@@ -24,7 +24,8 @@ type CWTResult struct {
 // each scale, using reflective boundary conditions to suppress edge artifacts.
 //
 // For each scale a, coefficients measure how much the signal resembles the
-// Ricker shape at that scale — large values indicate structural boundaries.
+// Ricker shape at that scale: large positive values mark the center of a
+// region busier than its surroundings, large negative values a quiet gap.
 func ComputeCWT(signal []float64, scales []float64) CWTResult {
 	N := len(signal)
 	result := CWTResult{
@@ -39,7 +40,10 @@ func ComputeCWT(signal []float64, scales []float64) CWTResult {
 	}
 
 	for si, a := range scales {
-		half := min(int(math.Ceil(5*a)), (N+1)/2)
+		// Never shorten the kernel to fit the signal: without its negative
+		// lobes it no longer sums to zero and scores flat input as a peak.
+		// reflectIdx supplies samples for positions beyond either end.
+		half := int(math.Ceil(5 * a))
 		invSqrtA := 1.0 / math.Sqrt(a)
 		coeffs := make([]float64, N)
 
@@ -85,9 +89,9 @@ func reflectIdx(idx, N int) int {
 type Band int
 
 const (
-	BandFine   Band = iota // scales 1–2: individual statements
-	BandMedium             // scales 4–16: functions/types
-	BandCoarse             // scales 32–128: file sections
+	BandFine   Band = iota // scales 1–2: roughly statement-sized
+	BandMedium             // scales 4–16: roughly function-sized
+	BandCoarse             // scales 32–128: roughly section-sized
 )
 
 func (b Band) String() string {
@@ -113,7 +117,7 @@ func scaleToBand(scale float64) Band {
 	}
 }
 
-// Peak represents a detected structural boundary in the signal.
+// Peak is the center of a region that stands out from its surroundings.
 type Peak struct {
 	Line        int     // 1-indexed source line
 	Coefficient float64 // signed CWT coefficient (magnitude = importance)
@@ -122,7 +126,7 @@ type Peak struct {
 }
 
 // DetectPeaks finds local maxima across all CWT scales and collapses
-// cross-scale ridges: the same structural boundary typically appears as
+// cross-scale ridges: the same region typically appears as
 // a peak at multiple scales, and we keep only the dominant one.
 func DetectPeaks(cwt CWTResult, threshold float64, maxPeaks, ridgeWindow int) []Peak {
 	if maxPeaks == 0 {

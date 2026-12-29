@@ -9,18 +9,18 @@ import (
 // DeadCodeReport classifies every function in the package into one of three
 // reachability categories.
 type DeadCodeReport struct {
-	// Called functions are reachable via direct call edges from the entry point.
+	// Called functions are reachable via call edges from the entry point.
 	Called []FuncRef
 
-	// Referenced functions appear as values within reachable code — passed as
-	// callbacks, registered in FuncMaps, assigned to variables — but are never
-	// directly called. At runtime they may be invoked; static analysis cannot
-	// trace the call. The canonical case is html/template FuncMaps.
-	// These should NOT be deleted without verifying the reference sites.
+	// Referenced functions are reachable only indirectly: used as a value
+	// (callback, FuncMap entry), run by init or a package-level variable
+	// initializer, or called by another Referenced function. They may run,
+	// so do not delete them without checking the reference sites.
 	Referenced []FuncRef
 
-	// Unreachable functions are in the package but appear in neither of the
-	// above sets. They are genuine dead code candidates.
+	// Unreachable functions are in neither set. They are candidates only:
+	// use from tests, other modules, reflection, or templates calling methods
+	// is not visible here.
 	Unreachable []FuncRef
 }
 
@@ -31,32 +31,68 @@ type FuncRef struct {
 	Line int
 }
 
-// computeDeadCode builds the reachability report by traversing from entryName,
-// following call edges and tracking value references separately.
+// computeDeadCode sorts every function in index into the report's categories.
 //
-// The calledSet is the set of function names already known to be reachable via
-// call edges (derived from the call graph tree). computeDeadCode uses it as a
-// starting point and additionally scans for value-position references within
-// each reachable function's body.
-func computeDeadCode(entryName string, index FuncIndex, fset *token.FileSet, calledSet map[string]bool) DeadCodeReport {
+// called holds the functions reachable via call edges from the entry point.
+// Everything else reachable is Referenced: functions named in called bodies,
+// init functions, and package-level variable initializers, plus whatever those
+// functions reach in turn.
+func computeDeadCode(files []*ast.File, index FuncIndex, fset *token.FileSet, called map[string]bool) DeadCodeReport {
 	referenced := make(map[string]bool)
+	var pending []ast.Node // reachable code not yet scanned
 
-	// For each already-called function, scan its body for function values
-	// appearing in non-call positions (callbacks, FuncMaps, etc.).
-	for name := range calledSet {
-		fd, ok := index[name]
-		if !ok || fd.Body == nil {
-			continue
+	mark := func(fd *ast.FuncDecl) {
+		key := funcDeclKey(fd, index)
+		if key == "" || called[key] || referenced[key] {
+			return
 		}
-		scanValueRefs(fd.Body, index, name, calledSet, referenced)
+		referenced[key] = true
+		if fd.Body != nil {
+			pending = append(pending, fd.Body)
+		}
+	}
+
+	for name := range called {
+		if fd := index[name]; fd != nil && fd.Body != nil {
+			pending = append(pending, fd.Body)
+		}
+	}
+	// The runtime runs these without any visible call.
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok == token.VAR {
+					pending = append(pending, d)
+				}
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name == "init" && d.Body != nil {
+					mark(d)
+					// A package may have several init functions but the
+					// index keeps one, so scan each body regardless.
+					pending = append(pending, d.Body)
+				}
+			}
+		}
+	}
+
+	for len(pending) > 0 {
+		node := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, fd := range namedFuncs(node, index) {
+			mark(fd)
+		}
 	}
 
 	var report DeadCodeReport
 	for key, fd := range index {
+		if funcDeclKey(fd, index) != key {
+			continue // alias of a function listed under its qualified name
+		}
 		pos := fset.Position(fd.Pos())
 		ref := FuncRef{Name: key, File: pos.Filename, Line: pos.Line}
 		switch {
-		case calledSet[key]:
+		case called[key]:
 			report.Called = append(report.Called, ref)
 		case referenced[key]:
 			report.Referenced = append(report.Referenced, ref)
@@ -72,58 +108,24 @@ func computeDeadCode(entryName string, index FuncIndex, fset *token.FileSet, cal
 	return report
 }
 
-// scanValueRefs finds function identifiers used as values (not in call position)
-// within body. These are candidates for the Referenced set.
-//
-// The key insight: in `template.FuncMap{"sum": sum}`, the identifier `sum` has
-// a source position that is NOT the Fun field of any CallExpr. By first
-// collecting all Fun positions, we can exclude them and identify value uses.
-func scanValueRefs(
-	body *ast.BlockStmt,
-	index FuncIndex,
-	ownerName string,
-	calledSet map[string]bool,
-	referenced map[string]bool,
-) {
-	// Pass 1: collect positions that are in "call" position (Fun of a CallExpr).
-	callPos := make(map[token.Pos]bool)
-	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			callPos[call.Fun.Pos()] = true
-		}
-		return true
-	})
-
-	// Pass 2: find identifiers/selectors in value position that name functions.
-	ast.Inspect(body, func(n ast.Node) bool {
+// namedFuncs returns the functions in index that node mentions, whether called
+// or used as values. Matching is by name only, so it can include functions
+// that merely share a name with a variable or field.
+func namedFuncs(node ast.Node, index FuncIndex) []*ast.FuncDecl {
+	var found []*ast.FuncDecl
+	ast.Inspect(node, func(n ast.Node) bool {
 		switch v := n.(type) {
 		case *ast.SelectorExpr:
-			if callPos[v.Pos()] {
-				return true // in call position — handled elsewhere
-			}
-			// Cross-package value reference: pkg.Func or receiver.Method used as value.
-			suffix := "." + v.Sel.Name
-			for key := range index {
-				if strings.HasSuffix(key, suffix) && !calledSet[key] && key != ownerName {
-					referenced[key] = true
-				}
-			}
-			return false // don't re-visit v.Sel as a plain Ident
-
+			found = append(found, index.resolve(v)...)
+			// Visit only X: Sel is not a plain local name.
+			found = append(found, namedFuncs(v.X, index)...)
+			return false
 		case *ast.Ident:
-			if callPos[v.Pos()] {
-				return true
-			}
-			// Local function used as value.
-			if fd2, ok := index[v.Name]; ok {
-				key := funcDeclKey(fd2, index)
-				if key != "" && !calledSet[key] && key != ownerName {
-					referenced[key] = true
-				}
-			}
+			found = append(found, index.resolve(v)...)
 		}
 		return true
 	})
+	return found
 }
 
 // collectCalledNames walks a call graph tree and returns the set of all

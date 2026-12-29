@@ -107,14 +107,17 @@ func BuildWaveletTree(file *ast.File) *WaveletNode {
 	return root
 }
 
-// Transform runs a bottom-up wavelet decomposition over the tree.
+// Transform computes Approximation and Detail bottom-up over the tree.
+//
+// This is inspired by the Haar transform rather than an instance of it: it
+// sums where Haar averages, and the originals cannot be rebuilt from it.
 //
 // After Transform:
 //   - Approximation = baseline + sum of all descendants' baselines (subtree energy budget)
 //   - Detail = population std dev of direct children's approximations (sibling heterogeneity)
 //
-// A high Detail on a FuncDecl means that function mixes very simple and very
-// complex statements — a refactoring signal. A high Approximation means the
+// In a call graph, a high Detail means the function calls both very simple and
+// very complex functions — a refactoring signal. A high Approximation means the
 // entire subtree is costly.
 func (wn *WaveletNode) Transform() {
 	if wn == nil {

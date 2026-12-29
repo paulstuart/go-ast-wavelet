@@ -24,7 +24,7 @@ type FuncFingerprint struct {
 type SimilarPair struct {
 	A          string  // function name
 	B          string  // function name
-	Similarity float64 // cosine similarity in [0,1]; 1.0 = identical structure
+	Similarity float64 // cosine similarity in [-1,1]; 1.0 = same shape
 }
 
 // ComputeFingerprints builds a structural fingerprint for every function with a

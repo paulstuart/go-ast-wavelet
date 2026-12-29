@@ -12,7 +12,7 @@ Parse the arguments: first word = directory (default `.`), second word = entry f
 
 - `analyze_package` — full overview: call graph, complexity, entropy, line hotspots
 - `refactor_candidates` — functions with high entropy (mixed-complexity callees)
-- `structural_boundaries` — CWT boundaries by band for context chunking
+- `structural_boundaries` — centers of dense regions and quiet gaps, by size band
 - `find_similar_functions` — structural clone candidates (consolidation targets)
 - `dead_code_analysis` — called / referenced-only / unreachable classification
 - `engineering_metrics` — fan-in, exported API hotspots, complexity cliffs
@@ -37,15 +37,15 @@ Get the call graph. Note:
 
 Classify every function:
 
-- **unreachable**: safe deletion candidates — verify with tests first
-- **referenced-only**: the category Go's native tools miss — functions passed as values to `template.FuncMap`, `http.HandleFunc`, goroutine launchers, etc. These are alive at runtime even though no call site is visible. Do not delete without tracing the reference sites.
+- **unreachable**: deletion candidates — matching is by name, so confirm with `go run golang.org/x/tools/cmd/deadcode@latest` and tests first
+- **referenced-only**: reached indirectly — passed as values to `template.FuncMap`, `http.HandleFunc`, etc., run by `init` or package variables, or called by such functions. They may run even though there is no call path from the entry point. Do not delete without tracing the reference sites.
 - **called**: reachable, keep
 
 ### 3. Run `engineering_metrics`
 
 Three views:
 
-- **Fan-in**: high fan-in + high complexity = most dangerous functions to change
+- **Fan-in**: number of distinct calling functions; high fan-in + high complexity = most dangerous functions to change
 - **Exported hotspots**: public API ranked by complexity — high scores burden every caller
 - **Complexity cliffs**: `total_score / surface_score` is high — the caller sees a cheap function but one level down is a complexity explosion. Ratio ≥ 10 warrants a naming or doc change to make the cost visible.
 
@@ -55,7 +55,7 @@ Pairs above 0.90 cosine similarity share structural pattern. At 0.98+ they are n
 
 ### 5. Use `structural_boundaries` for context assembly
 
-Coarse boundaries (scale ≥ 32) are natural section dividers. Use them as `Read` call boundaries to load only the relevant section of a large file rather than the whole thing.
+Each result is the center of a region, not its edge. Positive coefficients mark dense regions; negative ones mark quiet gaps. To load part of a large file, pick a negative line, move to the nearest declaration start, and split there. Never split on a positive line. Coarse results are rare in files under about 300 lines.
 
 ## Output format
 

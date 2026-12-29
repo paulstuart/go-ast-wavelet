@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"path/filepath"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -31,7 +32,7 @@ func main() {
 	s.AddTool(mcp.NewTool("analyze_package",
 		mcp.WithDescription(
 			"Full wavelet analysis: call graph rooted at the entry function with per-function "+
-				"Complexity (total subtree energy) and Entropy (internal heterogeneity) scores, "+
+				"Complexity (own body plus everything it calls) and Entropy (how uneven its direct callees are) scores, "+
 				"plus per-line irregularity hotspots. High Entropy = refactor signal. Use first.",
 		),
 		mcp.WithString("dir", mcp.Required(), mcp.Description("Path to the Go package directory.")),
@@ -50,9 +51,11 @@ func main() {
 
 	s.AddTool(mcp.NewTool("structural_boundaries",
 		mcp.WithDescription(
-			"Natural structural boundaries via Ricker CWT at eight scales. Bands: "+
-				"fine (statements, 1-2), medium (functions, 4-16), coarse (sections, 32-128). "+
-				"Coarse boundaries are best split points for LLM context chunks.",
+			"Regions of each file that stand out from their surroundings, via Ricker CWT at eight scales. "+
+				"Each result is the CENTER of a region, not its edge: a positive coefficient is a dense region, "+
+				"a negative one a quiet gap. Bands give rough size in lines: fine (1-2), medium (4-16), coarse (32-128). "+
+				"Do not split a file on a positive line. To split, take a negative line and move to the nearest declaration start. "+
+				"Returns the 30 strongest across all bands; coarse results are rare in files under about 300 lines.",
 		),
 		mcp.WithString("dir", mcp.Required(), mcp.Description("Path to the Go package directory.")),
 		mcp.WithString("band", mcp.Description("Filter to 'fine', 'medium', or 'coarse'. All if omitted.")),
@@ -62,18 +65,19 @@ func main() {
 		mcp.WithDescription(
 			"Pairs of functions with similar Haar wavelet fingerprints — structural clone candidates. "+
 				"Detects same control-flow pattern regardless of identifier names. "+
-				"Score 1.0 = identical structure. Structural similarity only; verify semantics manually.",
+				"Score 1.0 = same shape after normalizing length and size. Structural similarity only; verify semantics manually.",
 		),
 		mcp.WithString("dir", mcp.Required(), mcp.Description("Path to the Go package directory.")),
-		mcp.WithNumber("threshold", mcp.Description("Cosine similarity threshold (0–1). Defaults to 0.90.")),
+		mcp.WithNumber("threshold", mcp.Description("Cosine similarity threshold (-1 to 1). Defaults to 0.90.")),
 	), handleFindSimilarFunctions)
 
 	s.AddTool(mcp.NewTool("dead_code_analysis",
 		mcp.WithDescription(
 			"Classify every function as called, referenced-only, or unreachable. "+
-				"'referenced' covers the case Go's native tools miss: functions passed as values "+
-				"(template FuncMaps, http.HandleFunc callbacks, etc.) that look dead to the "+
-				"compiler but are alive at runtime. 'unreachable' are genuine deletion candidates.",
+				"'referenced' covers functions reached indirectly: passed as values (template FuncMaps, "+
+				"http.HandleFunc callbacks), run by init or package variables, or called by such functions. "+
+				"'unreachable' are deletion candidates; matching is by name, so confirm with "+
+				"golang.org/x/tools/cmd/deadcode. Use from tests, reflection, or other modules is not seen.",
 		),
 		mcp.WithString("dir", mcp.Required(), mcp.Description("Path to the Go package directory.")),
 		mcp.WithString("entry", mcp.Description("Entry function name. Defaults to 'main'.")),
@@ -81,7 +85,7 @@ func main() {
 
 	s.AddTool(mcp.NewTool("engineering_metrics",
 		mcp.WithDescription(
-			"Derived call-graph metrics: fan-in (how many callers reach each function — "+
+			"Derived call-graph metrics: fan-in (how many distinct functions call each function — "+
 				"high fan-in + high complexity = fragile change target), exported API hotspots "+
 				"(complexity burden on package consumers), and complexity cliffs (functions that "+
 				"look cheap but trigger expensive subtrees — where surprising bugs hide).",
@@ -116,12 +120,13 @@ func handleAnalyzePackage(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 		nodes[i] = outNode{n.Name, filepath.Base(n.File), n.Line, n.Depth, round2(n.Complexity), round2(n.Entropy)}
 	}
 	type outHotspot struct {
+		File         string  `json:"file"`
 		Line         int     `json:"line"`
 		Irregularity float64 `json:"irregularity"`
 	}
 	hotspots := make([]outHotspot, len(report.LineHotspots))
 	for i, h := range report.LineHotspots {
-		hotspots[i] = outHotspot{h.Line, round2(h.Irregularity)}
+		hotspots[i] = outHotspot{filepath.Base(h.File), h.Line, round2(h.Irregularity)}
 	}
 	return jsonResult(map[string]any{
 		"dir": report.Dir, "entry_point": report.EntryPoint,
@@ -179,6 +184,7 @@ func handleStructuralBoundaries(_ context.Context, req mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(fmt.Sprintf("analysis failed: %v", err)), nil
 	}
 	type outBoundary struct {
+		File        string  `json:"file"`
 		Line        int     `json:"line"`
 		Band        string  `json:"band"`
 		Scale       float64 `json:"scale"`
@@ -189,13 +195,14 @@ func handleStructuralBoundaries(_ context.Context, req mcp.CallToolRequest) (*mc
 		if bandFilter != "" && b.Band != bandFilter {
 			continue
 		}
-		boundaries = append(boundaries, outBoundary{b.Line, b.Band, b.Scale, round2(b.Coeff)})
+		boundaries = append(boundaries, outBoundary{filepath.Base(b.File), b.Line, b.Band, b.Scale, round2(b.Coeff)})
 	}
 	return jsonResult(map[string]any{
 		"dir": report.Dir, "band_filter": bandFilter, "boundaries": boundaries,
 		"interpretation": map[string]string{
-			"fine": "Statement boundaries (1-2).", "medium": "Function/type boundaries (4-16).",
-			"coarse": "Section boundaries (32-128). Best LLM context split points.",
+			"line":        "Center of the region, not its edge.",
+			"coefficient": "Positive = denser than its surroundings; negative = a quiet gap.",
+			"band":        "Rough region size in lines: fine 1-2, medium 4-16, coarse 32-128.",
 		},
 	})
 }
@@ -203,10 +210,12 @@ func handleStructuralBoundaries(_ context.Context, req mcp.CallToolRequest) (*mc
 func handleFindSimilarFunctions(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	dir := req.GetString("dir", ".")
 	threshold := req.GetFloat("threshold", 0.90)
-	report, err := astwavelet.Analyze(filepath.Clean(dir), "main")
+	dir = filepath.Clean(dir)
+	fset, files, _, err := astwavelet.LoadPackage(dir)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("analysis failed: %v", err)), nil
 	}
+	similar := astwavelet.FindSimilarFunctions(astwavelet.ComputeFingerprints(files, fset), threshold)
 	type outPair struct {
 		FunctionA  string  `json:"function_a"`
 		FunctionB  string  `json:"function_b"`
@@ -214,12 +223,11 @@ func handleFindSimilarFunctions(_ context.Context, req mcp.CallToolRequest) (*mc
 		Note       string  `json:"note"`
 	}
 	var pairs []outPair
-	for _, p := range report.SimilarFunctions {
-		if p.Similarity < threshold {
-			continue
-		}
+	for _, p := range similar {
 		note := "similar structural rhythm — worth comparing"
 		switch {
+		case p.Similarity < 0.90:
+			note = "weak structural resemblance"
 		case p.Similarity >= 0.98:
 			note = "near-identical structure — strong consolidation candidate"
 		case p.Similarity >= 0.95:
@@ -228,7 +236,7 @@ func handleFindSimilarFunctions(_ context.Context, req mcp.CallToolRequest) (*mc
 		pairs = append(pairs, outPair{p.A, p.B, round2(p.Similarity), note})
 	}
 	return jsonResult(map[string]any{
-		"dir": report.Dir, "threshold": threshold, "pairs": pairs,
+		"dir": dir, "threshold": threshold, "pairs": pairs,
 		"caveat": "Structural similarity only — verify semantics before consolidating.",
 	})
 }
@@ -257,9 +265,9 @@ func handleDeadCodeAnalysis(_ context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		"called": toOut(report.DeadCode.Called), "referenced": toOut(report.DeadCode.Referenced),
 		"unreachable": toOut(report.DeadCode.Unreachable),
 		"interpretation": map[string]string{
-			"called":      "Reachable via call edges. Safe to keep.",
-			"referenced":  "Used as a value (callback, FuncMap, etc.) — may be alive at runtime. Verify before removing.",
-			"unreachable": "Not called and not referenced. Deletion candidates.",
+			"called":      "Reachable via call edges. Keep.",
+			"referenced":  "Reached indirectly (callback, FuncMap, init, package variable) — may run. Verify before removing.",
+			"unreachable": "Not called and not referenced. Deletion candidates — confirm with golang.org/x/tools/cmd/deadcode.",
 		},
 	})
 }
@@ -332,5 +340,5 @@ func jsonResult(v any) (*mcp.CallToolResult, error) {
 }
 
 func round2(f float64) float64 {
-	return float64(int(f*100+0.5)) / 100
+	return math.Round(f*100) / 100
 }

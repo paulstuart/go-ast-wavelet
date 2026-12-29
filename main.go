@@ -5,7 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"log"
-	"math"
+	"path/filepath"
 	"sort"
 
 	"github.com/paulstuart/go-ast-wavelet/astwavelet"
@@ -74,52 +74,29 @@ func callGraphAnalysis(fset *token.FileSet, index astwavelet.FuncIndex) {
 	}
 }
 
-// signalAnalysis applies Ricker CWT and Haar DWT to a flat per-line signal
-// built from AST node positions across all files in the package.
+// signalAnalysis applies Ricker CWT and Haar DWT to each file's per-line
+// signal and prints the strongest results across the package.
 func signalAnalysis(fset *token.FileSet, files []*ast.File) {
-	// Merge per-line signals across all files into a single signal.
-	// Each file contributes a slice; we concatenate them.
-	var signal []float64
-	for _, f := range files {
-		signal = append(signal, astwavelet.BuildLineSignal(f, fset)...)
-	}
-
-	cwt := astwavelet.ComputeCWT(signal, astwavelet.DefaultScales)
-	peaks := astwavelet.DetectPeaks(cwt, 0.3, 20, 2)
+	boundaries, hotspots := astwavelet.AnalyzeSignals(files, fset)
 
 	fmt.Println("=== SIGNAL ANALYSIS: Structural Boundaries (Ricker CWT) ===")
-	fmt.Printf("%-5s  %-8s  %-10s  %s\n", "Line", "Band", "Coeff", "Scale")
-	fmt.Println(repeat("-", 40))
-	for _, p := range peaks {
-		fmt.Printf("L%-4d  %-8s  %+.4f    %.0f\n", p.Line, p.Band, p.Coefficient, p.Scale)
-	}
-
-	maxLevels := min(int(math.Log2(float64(len(signal)))), 8)
-	decomp := astwavelet.HaarDecompose(signal, maxLevels)
-	irregularity := astwavelet.PerLineIrregularity(decomp, len(signal))
-
-	type lineScore struct {
-		line  int
-		score float64
-	}
-	var hot []lineScore
-	for i, s := range irregularity {
-		if s > 0.05 {
-			hot = append(hot, lineScore{i + 1, s})
-		}
-	}
-	sort.Slice(hot, func(i, j int) bool { return hot[i].score > hot[j].score })
-	if len(hot) > 15 {
-		hot = hot[:15]
+	fmt.Printf("%-20s  %-8s  %-10s  %s\n", "Location", "Band", "Coeff", "Scale")
+	fmt.Println(repeat("-", 50))
+	for _, b := range boundaries[:min(len(boundaries), 20)] {
+		fmt.Printf("%-20s  %-8s  %+-10.4f  %.0f\n", location(b.File, b.Line), b.Band, b.Coeff, b.Scale)
 	}
 
 	fmt.Println()
 	fmt.Println("=== SIGNAL ANALYSIS: Per-Line Irregularity (Haar DWT) ===")
-	fmt.Printf("%-5s  %s\n", "Line", "Irregularity")
-	fmt.Println(repeat("-", 25))
-	for _, h := range hot {
-		fmt.Printf("L%-4d  %.4f\n", h.line, h.score)
+	fmt.Printf("%-20s  %s\n", "Location", "Irregularity")
+	fmt.Println(repeat("-", 36))
+	for _, h := range hotspots[:min(len(hotspots), 15)] {
+		fmt.Printf("%-20s  %.4f\n", location(h.File, h.Line), h.Irregularity)
 	}
+}
+
+func location(file string, line int) string {
+	return fmt.Sprintf("%s:%d", filepath.Base(file), line)
 }
 
 func repeat(s string, n int) string {

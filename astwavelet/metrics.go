@@ -18,11 +18,12 @@ type ComplexityCliff struct {
 	Ratio         float64 // TotalScore / SurfaceScore — higher = steeper cliff
 }
 
-// computeFanIn counts how many distinct parent nodes each function has in the
-// call graph tree. A high fan-in means many things depend on this function —
-// it's a high-risk change target regardless of its own complexity.
+// computeFanIn counts how many distinct functions call each function. The tree
+// repeats a function once per call path, so parents are deduplicated by name.
+// A high fan-in means many things depend on this function — it's a high-risk
+// change target regardless of its own complexity.
 func computeFanIn(root *WaveletNode) map[string]int {
-	fanIn := make(map[string]int)
+	callers := make(map[string]map[string]bool)
 	var walk func(*WaveletNode)
 	walk = func(wn *WaveletNode) {
 		if wn == nil {
@@ -31,12 +32,20 @@ func computeFanIn(root *WaveletNode) map[string]int {
 		for _, child := range wn.Children {
 			name := strings.TrimSuffix(child.Name, " (↺)")
 			if name != "" {
-				fanIn[name]++
+				if callers[name] == nil {
+					callers[name] = make(map[string]bool)
+				}
+				callers[name][wn.Name] = true
 			}
 			walk(child)
 		}
 	}
 	walk(root)
+
+	fanIn := make(map[string]int, len(callers))
+	for name, set := range callers {
+		fanIn[name] = len(set)
+	}
 	return fanIn
 }
 

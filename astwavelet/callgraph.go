@@ -283,12 +283,15 @@ func bodyComplexity(fd *ast.FuncDecl) float64 {
 	return total
 }
 
-// funcDeclKey reverse-looks up a FuncDecl's key in the index.
+// funcDeclKey reverse-looks up a FuncDecl's key in the index. Imported
+// functions have both a bare and a qualified key; the qualified (longer) one
+// is returned so the result does not depend on map order.
 func funcDeclKey(fd *ast.FuncDecl, index FuncIndex) string {
+	var best string
 	for key, v := range index {
-		if v == fd {
-			return key
+		if v == fd && len(key) > len(best) {
+			best = key
 		}
 	}
-	return ""
+	return best
 }

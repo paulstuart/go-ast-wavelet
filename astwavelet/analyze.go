@@ -17,8 +17,8 @@ type Report struct {
 	// Entropy = sibling heterogeneity (how varied the direct callees are).
 	CallGraph []CallNode
 
-	// FanIn maps each function name to the number of distinct call sites that
-	// reach it within the call graph. High fan-in + high complexity = fragile.
+	// FanIn maps each function name to the number of distinct functions that
+	// call it within the call graph. High fan-in + high complexity = fragile.
 	FanIn map[string]int
 
 	// ExportedHotspots is the exported subset of CallGraph, sorted by Complexity.
@@ -30,8 +30,10 @@ type Report struct {
 	// away is a complexity explosion.
 	ComplexityCliffs []ComplexityCliff
 
-	// Boundaries are structural transition points detected by Ricker CWT.
-	// Organized by band: fine (statements), medium (functions), coarse (sections).
+	// Boundaries are regions that stand out from their surroundings, detected
+	// by Ricker CWT and located by their centers, not their edges. Band is the
+	// rough size of the region in lines: fine (1-2), medium (4-16), coarse
+	// (32-128).
 	Boundaries []Boundary
 
 	// LineHotspots are the highest-irregularity lines from the Haar DWT.
@@ -42,8 +44,8 @@ type Report struct {
 	SimilarFunctions []SimilarPair
 
 	// DeadCode classifies every function as called, referenced-only, or unreachable.
-	// Referenced-only covers the template FuncMap / callback pattern where a
-	// function is passed as a value but never directly called.
+	// Referenced-only covers functions reached indirectly, such as template
+	// FuncMap entries and callbacks.
 	DeadCode DeadCodeReport
 }
 
@@ -58,9 +60,11 @@ type CallNode struct {
 	Entropy        float64  // Detail: sibling heterogeneity
 }
 
-// Boundary is a structural transition in the source code.
+// Boundary marks the center of a region that differs from its surroundings.
+// Coeff is positive for a dense region and negative for a quiet gap.
 type Boundary struct {
-	Line  int
+	File  string
+	Line  int // 1-indexed within File
 	Band  string
 	Scale float64
 	Coeff float64
@@ -68,7 +72,8 @@ type Boundary struct {
 
 // LineHotspot is a source line with elevated structural irregularity.
 type LineHotspot struct {
-	Line         int
+	File         string
+	Line         int // 1-indexed within File
 	Irregularity float64
 }
 
@@ -91,13 +96,13 @@ func Analyze(dir, entryPoint string) (*Report, error) {
 		report.ExportedHotspots = filterExported(report.CallGraph)
 		report.ComplexityCliffs = findComplexityCliffs(report.CallGraph, 5.0)
 
-		// Dead code: use the call graph's reachable set + value-reference scan.
+		// Dead code: the call graph's reachable set, then indirect references.
 		called := collectCalledNames(root)
-		report.DeadCode = computeDeadCode(entryPoint, index, fset, called)
+		report.DeadCode = computeDeadCode(files, index, fset, called)
 	}
 
 	// Signal analysis.
-	report.Boundaries, report.LineHotspots = buildSignalReport(files, fset)
+	report.Boundaries, report.LineHotspots = AnalyzeSignals(files, fset)
 
 	// Structural similarity.
 	fps := ComputeFingerprints(files, fset)
@@ -141,50 +146,50 @@ func collectCallNodes(root *WaveletNode, fset *token.FileSet) []CallNode {
 	return nodes
 }
 
-func buildSignalReport(files []*ast.File, fset *token.FileSet) ([]Boundary, []LineHotspot) {
-	var signal []float64
+const (
+	maxBoundaries   = 30
+	maxLineHotspots = 20
+)
+
+// AnalyzeSignals finds Boundaries and LineHotspots in files, each
+// ranked strongest first across all files. Every file is transformed on its
+// own, so line numbers are relative to the file and structure in one file
+// cannot influence scores in another.
+func AnalyzeSignals(files []*ast.File, fset *token.FileSet) ([]Boundary, []LineHotspot) {
+	var boundaries []Boundary
+	var hotspots []LineHotspot
+
 	for _, f := range files {
-		signal = append(signal, BuildLineSignal(f, fset)...)
-	}
+		name := fset.File(f.Pos()).Name()
+		signal := BuildLineSignal(f, fset)
 
-	cwt := ComputeCWT(signal, DefaultScales)
-	peaks := DetectPeaks(cwt, 0.3, 30, 2)
+		cwt := ComputeCWT(signal, DefaultScales)
+		for _, p := range DetectPeaks(cwt, 0.3, maxBoundaries, 2) {
+			boundaries = append(boundaries, Boundary{
+				File:  name,
+				Line:  p.Line,
+				Band:  p.Band.String(),
+				Scale: p.Scale,
+				Coeff: p.Coefficient,
+			})
+		}
 
-	boundaries := make([]Boundary, len(peaks))
-	for i, p := range peaks {
-		boundaries[i] = Boundary{
-			Line:  p.Line,
-			Band:  p.Band.String(),
-			Scale: p.Scale,
-			Coeff: p.Coefficient,
+		maxLevels := min(int(math.Log2(float64(len(signal)))), 8)
+		decomp := HaarDecompose(signal, maxLevels)
+		for i, s := range PerLineIrregularity(decomp, len(signal)) {
+			if s > 0.05 {
+				hotspots = append(hotspots, LineHotspot{File: name, Line: i + 1, Irregularity: s})
+			}
 		}
 	}
 
-	maxLevels := min(int(math.Log2(float64(len(signal)))), 8)
-	decomp := HaarDecompose(signal, maxLevels)
-	irregularity := PerLineIrregularity(decomp, len(signal))
-
-	type scored struct {
-		line  int
-		score float64
-	}
-	var scored2 []scored
-	for i, s := range irregularity {
-		if s > 0.05 {
-			scored2 = append(scored2, scored{i + 1, s})
-		}
-	}
-	sort.Slice(scored2, func(i, j int) bool {
-		return scored2[i].score > scored2[j].score
+	sort.SliceStable(boundaries, func(i, j int) bool {
+		return math.Abs(boundaries[i].Coeff) > math.Abs(boundaries[j].Coeff)
 	})
-	if len(scored2) > 20 {
-		scored2 = scored2[:20]
-	}
+	sort.SliceStable(hotspots, func(i, j int) bool {
+		return hotspots[i].Irregularity > hotspots[j].Irregularity
+	})
 
-	hotspots := make([]LineHotspot, len(scored2))
-	for i, s := range scored2 {
-		hotspots[i] = LineHotspot{Line: s.line, Irregularity: s.score}
-	}
-
-	return boundaries, hotspots
+	return boundaries[:min(len(boundaries), maxBoundaries)],
+		hotspots[:min(len(hotspots), maxLineHotspots)]
 }
