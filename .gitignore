@@ -7,8 +7,8 @@
 *.dll
 *.so
 *.dylib
-go-ast-wavelet
-mcp
+/go-ast-wavelet
+/mcp
 
 # Test binary, built with `go test -c`
 *.test
