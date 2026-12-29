@@ -20,6 +20,12 @@ type WaveletNode struct {
 	// Detail: population std dev of children's approximations.
 	// Higher = children are structurally heterogeneous (mixed complexity).
 	Detail float64 `json:"detail"`
+
+	// ID is the function's identity for call-graph nodes (empty for AST nodes).
+	ID FuncID `json:"id,omitempty"`
+
+	repeat bool // call-graph leaf standing for a function expanded elsewhere
+	final  bool // coefficients precomputed (call graph); Transform skips the node
 }
 
 // BaselineComplexity assigns initial structural energy to an AST node type.
@@ -116,8 +122,11 @@ func BuildWaveletTree(file *ast.File) *WaveletNode {
 // A high Detail on a FuncDecl means that function mixes very simple and very
 // complex statements — a refactoring signal. A high Approximation means the
 // entire subtree is costly.
+//
+// Call-graph trees from Graph.Tree arrive with final coefficients (reachable
+// energy counted once per function, not per path); Transform leaves them as is.
 func (wn *WaveletNode) Transform() {
-	if wn == nil {
+	if wn == nil || wn.final {
 		return
 	}
 

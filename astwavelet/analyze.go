@@ -49,13 +49,14 @@ type Report struct {
 
 // CallNode is one function in the call graph.
 type CallNode struct {
-	Name           string
-	File           string
-	Line           int
-	Depth          int
+	ID              FuncID
+	Name            string
+	File            string
+	Line            int
+	Depth           int
 	LocalComplexity float64 // body complexity only, excluding callees
-	Complexity     float64  // Approximation: total subtree energy
-	Entropy        float64  // Detail: sibling heterogeneity
+	Complexity      float64 // Approximation: total subtree energy
+	Entropy         float64 // Detail: sibling heterogeneity
 }
 
 // Boundary is a structural transition in the source code.
@@ -72,35 +73,52 @@ type LineHotspot struct {
 	Irregularity float64
 }
 
+// Options configures AnalyzeWith.
+type Options struct {
+	// Dir is the directory patterns are resolved against.
+	Dir string
+	// Patterns selects the packages to analyze (default "."); same-module
+	// packages they import are always included.
+	Patterns []string
+	// Entry is the entry point: "main", a short name ("Handler",
+	// "Server.Run"), a display name ("pkg.Func") or a FuncID.
+	Entry string
+}
+
 // Analyze runs the full pipeline on the package at dir, starting the call
 // graph from entryPoint (typically "main").
 func Analyze(dir, entryPoint string) (*Report, error) {
-	fset, files, index, err := LoadPackage(dir)
+	return AnalyzeWith(Options{Dir: dir, Entry: entryPoint})
+}
+
+// AnalyzeWith runs the full pipeline with explicit options.
+func AnalyzeWith(o Options) (*Report, error) {
+	if o.Entry == "" {
+		o.Entry = "main"
+	}
+	p, err := LoadProgram(o.Dir, o.Patterns...)
 	if err != nil {
 		return nil, err
 	}
+	g := p.Graph()
 
-	report := &Report{Dir: dir, EntryPoint: entryPoint}
+	report := &Report{Dir: o.Dir, EntryPoint: o.Entry}
 
-	// Build call graph and compute all tree-based metrics in one pass.
-	root := BuildCallGraph(entryPoint, index, fset)
-	if root != nil {
-		root.Transform()
-		report.CallGraph = collectCallNodes(root, fset)
-		report.FanIn = computeFanIn(root)
+	// Call graph and the tree-based metrics.
+	if root := g.Tree(o.Entry); root != nil {
+		entries := p.EntryFuncs(o.Entry)
+		report.CallGraph = collectCallNodes(root, p.Fset)
+		report.FanIn = g.FanIn(entries)
 		report.ExportedHotspots = filterExported(report.CallGraph)
 		report.ComplexityCliffs = findComplexityCliffs(report.CallGraph, 5.0)
-
-		// Dead code: use the call graph's reachable set + value-reference scan.
-		called := collectCalledNames(root)
-		report.DeadCode = computeDeadCode(entryPoint, index, fset, called)
+		report.DeadCode = g.DeadCode(entries)
 	}
 
 	// Signal analysis.
-	report.Boundaries, report.LineHotspots = buildSignalReport(files, fset)
+	report.Boundaries, report.LineHotspots = buildSignalReport(p.Files, p.Fset)
 
 	// Structural similarity.
-	fps := ComputeFingerprints(files, fset)
+	fps := ComputeFingerprints(p.Files, p.Fset)
 	report.SimilarFunctions = FindSimilarFunctions(fps, 0.90)
 
 	return report, nil
@@ -110,8 +128,8 @@ func collectCallNodes(root *WaveletNode, fset *token.FileSet) []CallNode {
 	var nodes []CallNode
 	var collect func(*WaveletNode, int)
 	collect = func(wn *WaveletNode, depth int) {
-		if wn == nil {
-			return
+		if wn == nil || wn.repeat {
+			return // a repeat leaf's function is listed where it is expanded
 		}
 		pos := fset.Position(wn.ASTNode.Pos())
 
@@ -121,6 +139,7 @@ func collectCallNodes(root *WaveletNode, fset *token.FileSet) []CallNode {
 		}
 
 		nodes = append(nodes, CallNode{
+			ID:              wn.ID,
 			Name:            wn.Name,
 			File:            pos.Filename,
 			Line:            pos.Line,
@@ -135,7 +154,7 @@ func collectCallNodes(root *WaveletNode, fset *token.FileSet) []CallNode {
 	}
 	collect(root, 0)
 
-	sort.Slice(nodes, func(i, j int) bool {
+	sort.SliceStable(nodes, func(i, j int) bool {
 		return nodes[i].Complexity > nodes[j].Complexity
 	})
 	return nodes

@@ -70,10 +70,12 @@ func main() {
 
 	s.AddTool(mcp.NewTool("dead_code_analysis",
 		mcp.WithDescription(
-			"Classify every function as called, referenced-only, or unreachable. "+
-				"'referenced' covers the case Go's native tools miss: functions passed as values "+
-				"(template FuncMaps, http.HandleFunc callbacks, etc.) that look dead to the "+
-				"compiler but are alive at runtime. 'unreachable' are genuine deletion candidates.",
+			"Classify every function as called, referenced-only, interface-satisfying, or unreachable, "+
+				"from a type-resolved call graph rooted at the entry point and package initializers. "+
+				"'referenced' covers functions passed as values (template FuncMaps, http.HandleFunc "+
+				"callbacks, etc.) and what they call; 'interface_satisfying' covers methods that "+
+				"library code may call through an interface such as fmt.Stringer. "+
+				"'unreachable' are deletion candidates.",
 		),
 		mcp.WithString("dir", mcp.Required(), mcp.Description("Path to the Go package directory.")),
 		mcp.WithString("entry", mcp.Description("Entry function name. Defaults to 'main'.")),
@@ -241,25 +243,29 @@ func handleDeadCodeAnalysis(_ context.Context, req mcp.CallToolRequest) (*mcp.Ca
 		return mcp.NewToolResultError(fmt.Sprintf("analysis failed: %v", err)), nil
 	}
 	type outRef struct {
+		ID   string `json:"id"`
 		Name string `json:"name"`
 		File string `json:"file"`
 		Line int    `json:"line"`
+		Via  string `json:"via,omitempty"`
 	}
 	toOut := func(refs []astwavelet.FuncRef) []outRef {
 		out := make([]outRef, len(refs))
 		for i, r := range refs {
-			out[i] = outRef{r.Name, filepath.Base(r.File), r.Line}
+			out[i] = outRef{string(r.ID), r.Name, filepath.Base(r.File), r.Line, r.Via}
 		}
 		return out
 	}
 	return jsonResult(map[string]any{
 		"dir": report.Dir, "entry_point": report.EntryPoint,
 		"called": toOut(report.DeadCode.Called), "referenced": toOut(report.DeadCode.Referenced),
-		"unreachable": toOut(report.DeadCode.Unreachable),
+		"interface_satisfying": toOut(report.DeadCode.InterfaceSatisfying),
+		"unreachable":          toOut(report.DeadCode.Unreachable),
 		"interpretation": map[string]string{
-			"called":      "Reachable via call edges. Safe to keep.",
-			"referenced":  "Used as a value (callback, FuncMap, etc.) — may be alive at runtime. Verify before removing.",
-			"unreachable": "Not called and not referenced. Deletion candidates.",
+			"called":               "Reachable from the entry point or a package initializer via call edges. Safe to keep.",
+			"referenced":           "Reachable only through a use as a value (callback, FuncMap, handler table). Alive if that value is invoked; verify before removing.",
+			"interface_satisfying": "Not reached, but implements an external interface (via) that library code may call, e.g. fmt.Stringer.",
+			"unreachable":          "None of the above. Deletion candidates (reflection and templates are not modeled).",
 		},
 	})
 }

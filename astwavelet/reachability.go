@@ -1,157 +1,166 @@
 package astwavelet
 
 import (
-	"go/ast"
-	"go/token"
+	"go/types"
 	"strings"
 )
 
-// DeadCodeReport classifies every function in the package into one of three
-// reachability categories.
+// DeadCodeReport partitions every declared function and method in scope
+// (package init functions excepted) into exactly one bucket.
 type DeadCodeReport struct {
-	// Called functions are reachable via direct call edges from the entry point.
+	// Called: reachable from the entry point or a package initializer through
+	// call edges alone (direct calls and interface dispatch).
 	Called []FuncRef
 
-	// Referenced functions appear as values within reachable code — passed as
-	// callbacks, registered in FuncMaps, assigned to variables — but are never
-	// directly called. At runtime they may be invoked; static analysis cannot
-	// trace the call. The canonical case is html/template FuncMaps.
-	// These should NOT be deleted without verifying the reference sites.
+	// Referenced: reachable only through a use as a value somewhere on the way
+	// (a callback, http.HandleFunc target, FuncMap entry, method value). Alive
+	// at runtime if that value is ever invoked; verify before removing.
 	Referenced []FuncRef
 
-	// Unreachable functions are in the package but appear in neither of the
-	// above sets. They are genuine dead code candidates.
+	// InterfaceSatisfying: unreached methods that implement an interface
+	// declared outside the analyzed packages (fmt.Stringer, error,
+	// json.Marshaler, sort.Interface, ...). Code without an AST here (the
+	// standard library, dependencies) may call them; Via names the interface.
+	InterfaceSatisfying []FuncRef
+
+	// Unreachable: everything else. Deletion candidates.
 	Unreachable []FuncRef
 }
 
-// FuncRef identifies one function declaration.
+// FuncRef locates a function in the report.
 type FuncRef struct {
-	Name string
+	ID   FuncID
+	Name string // "pkg.Func" or "pkg.Type.Method"
 	File string
 	Line int
+	Via  string `json:",omitempty"` // InterfaceSatisfying: the interface satisfied
 }
 
-// computeDeadCode builds the reachability report by traversing from entryName,
-// following call edges and tracking value references separately.
-//
-// The calledSet is the set of function names already known to be reachable via
-// call edges (derived from the call graph tree). computeDeadCode uses it as a
-// starting point and additionally scans for value-position references within
-// each reachable function's body.
-func computeDeadCode(entryName string, index FuncIndex, fset *token.FileSet, calledSet map[string]bool) DeadCodeReport {
-	referenced := make(map[string]bool)
+// DeadCode classifies every declaration given the entry functions; package
+// initializers are always roots.
+func (g *Graph) DeadCode(entries []FuncID) DeadCodeReport {
+	p := g.Prog
+	roots := append(append([]FuncID{}, entries...), g.Inits...)
+	called := g.Reach(roots, isCall)
+	any := g.Reach(roots, func(EdgeKind) bool { return true })
+	var ext *extInterfaces
 
-	// For each already-called function, scan its body for function values
-	// appearing in non-call positions (callbacks, FuncMaps, etc.).
-	for name := range calledSet {
-		fd, ok := index[name]
-		if !ok || fd.Body == nil {
+	var r DeadCodeReport
+	for _, id := range p.ids {
+		if isInit(id) {
 			continue
 		}
-		scanValueRefs(fd.Body, index, name, calledSet, referenced)
-	}
-
-	var report DeadCodeReport
-	for key, fd := range index {
-		pos := fset.Position(fd.Pos())
-		ref := FuncRef{Name: key, File: pos.Filename, Line: pos.Line}
+		pos := p.Fset.Position(p.Decls[id].Pos())
+		ref := FuncRef{ID: id, Name: p.Name(id), File: pos.Filename, Line: pos.Line}
 		switch {
-		case calledSet[key]:
-			report.Called = append(report.Called, ref)
-		case referenced[key]:
-			report.Referenced = append(report.Referenced, ref)
+		case called[id]:
+			r.Called = append(r.Called, ref)
+		case any[id]:
+			r.Referenced = append(r.Referenced, ref)
 		default:
-			report.Unreachable = append(report.Unreachable, ref)
+			if ext == nil {
+				ext = collectExtInterfaces(p)
+			}
+			if via := ext.satisfied(p.objs[id]); via != "" {
+				ref.Via = via
+				r.InterfaceSatisfying = append(r.InterfaceSatisfying, ref)
+			} else {
+				r.Unreachable = append(r.Unreachable, ref)
+			}
 		}
 	}
-
-	sortFuncRefs(report.Called)
-	sortFuncRefs(report.Referenced)
-	sortFuncRefs(report.Unreachable)
-
-	return report
+	for _, b := range []*[]FuncRef{&r.Called, &r.Referenced, &r.InterfaceSatisfying, &r.Unreachable} {
+		sortFuncRefs(*b)
+	}
+	return r
 }
 
-// scanValueRefs finds function identifiers used as values (not in call position)
-// within body. These are candidates for the Referenced set.
-//
-// The key insight: in `template.FuncMap{"sum": sum}`, the identifier `sum` has
-// a source position that is NOT the Fun field of any CallExpr. By first
-// collecting all Fun positions, we can exclude them and identify value uses.
-func scanValueRefs(
-	body *ast.BlockStmt,
-	index FuncIndex,
-	ownerName string,
-	calledSet map[string]bool,
-	referenced map[string]bool,
-) {
-	// Pass 1: collect positions that are in "call" position (Fun of a CallExpr).
-	callPos := make(map[token.Pos]bool)
-	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			callPos[call.Fun.Pos()] = true
-		}
-		return true
-	})
-
-	// Pass 2: find identifiers/selectors in value position that name functions.
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch v := n.(type) {
-		case *ast.SelectorExpr:
-			if callPos[v.Pos()] {
-				return true // in call position — handled elsewhere
-			}
-			// Cross-package value reference: pkg.Func or receiver.Method used as value.
-			suffix := "." + v.Sel.Name
-			for key := range index {
-				if strings.HasSuffix(key, suffix) && !calledSet[key] && key != ownerName {
-					referenced[key] = true
-				}
-			}
-			return false // don't re-visit v.Sel as a plain Ident
-
-		case *ast.Ident:
-			if callPos[v.Pos()] {
-				return true
-			}
-			// Local function used as value.
-			if fd2, ok := index[v.Name]; ok {
-				key := funcDeclKey(fd2, index)
-				if key != "" && !calledSet[key] && key != ownerName {
-					referenced[key] = true
-				}
-			}
-		}
-		return true
-	})
+type namedIface struct {
+	name  string
+	iface *types.Interface
 }
 
-// collectCalledNames walks a call graph tree and returns the set of all
-// function names that appear in it (i.e., are reachable via call edges).
-func collectCalledNames(root *WaveletNode) map[string]bool {
-	called := make(map[string]bool)
-	var walk func(*WaveletNode)
-	walk = func(wn *WaveletNode) {
-		if wn == nil {
+// extInterfaces indexes, by method name, the non-generic interfaces declared
+// in packages imported (transitively) by the program but outside its scope
+// and module, plus the predeclared error.
+type extInterfaces struct {
+	byMethod map[string][]namedIface
+}
+
+func collectExtInterfaces(p *Program) *extInterfaces {
+	ext := &extInterfaces{byMethod: make(map[string][]namedIface)}
+	addIface := func(name string, iface *types.Interface) {
+		for i := range iface.NumMethods() {
+			m := iface.Method(i).Name()
+			ext.byMethod[m] = append(ext.byMethod[m], namedIface{name, iface})
+		}
+	}
+	addIface("error", types.Universe.Lookup("error").Type().Underlying().(*types.Interface))
+
+	seen := make(map[*types.Package]bool)
+	var visit func(*types.Package)
+	visit = func(tp *types.Package) {
+		if seen[tp] {
 			return
 		}
-		// Strip the recursion marker from stub nodes.
-		name := strings.TrimSuffix(wn.Name, " (↺)")
-		if name != "" {
-			called[name] = true
+		seen[tp] = true
+		path := tp.Path()
+		inModule := p.inScope[path] || (p.Module != "" && (path == p.Module || strings.HasPrefix(path, p.Module+"/")))
+		if !inModule {
+			scope := tp.Scope()
+			for _, name := range scope.Names() {
+				tn, ok := scope.Lookup(name).(*types.TypeName)
+				if !ok || tn.IsAlias() {
+					continue
+				}
+				iface, ok := tn.Type().Underlying().(*types.Interface)
+				if !ok || iface.NumMethods() == 0 || isGenericNamed(tn.Type()) {
+					continue
+				}
+				addIface(tp.Name()+"."+name, iface)
+			}
 		}
-		for _, child := range wn.Children {
-			walk(child)
+		for _, imp := range tp.Imports() {
+			visit(imp)
 		}
 	}
-	walk(root)
-	return called
+	for _, pkg := range p.Pkgs {
+		if pkg.Types != nil {
+			visit(pkg.Types)
+		}
+	}
+	return ext
+}
+
+// satisfied returns the name of an external interface that method fn's
+// receiver type implements, with fn among its methods, or "".
+func (ext *extInterfaces) satisfied(fn *types.Func) string {
+	if fn == nil {
+		return ""
+	}
+	n := recvNamed(fn)
+	if n == nil || n.TypeParams().Len() > 0 {
+		return ""
+	}
+	for _, c := range ext.byMethod[fn.Name()] {
+		if types.Implements(n, c.iface) || types.Implements(types.NewPointer(n), c.iface) {
+			return c.name
+		}
+	}
+	return ""
 }
 
 func sortFuncRefs(refs []FuncRef) {
 	for i := 1; i < len(refs); i++ {
-		for j := i; j > 0 && refs[j].Name < refs[j-1].Name; j-- {
+		for j := i; j > 0 && less(refs[j], refs[j-1]); j-- {
 			refs[j], refs[j-1] = refs[j-1], refs[j]
 		}
 	}
+}
+
+func less(a, b FuncRef) bool {
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+	return a.ID < b.ID
 }

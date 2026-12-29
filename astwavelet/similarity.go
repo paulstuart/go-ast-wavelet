@@ -46,8 +46,8 @@ func ComputeFingerprints(files []*ast.File, fset *token.FileSet) []FuncFingerpri
 				continue
 			}
 
-			startLine := fset.Position(fd.Pos()).Line  // 1-indexed, inclusive
-			endLine := fset.Position(fd.End()).Line    // 1-indexed, inclusive
+			startLine := fset.Position(fd.Pos()).Line // 1-indexed, inclusive
+			endLine := fset.Position(fd.End()).Line   // 1-indexed, inclusive
 			if startLine < 1 || endLine > fileLines {
 				continue
 			}

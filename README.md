@@ -23,23 +23,23 @@ Applied to a codebase, this lets you ask:
 ```
 Go Source Files
        │
-  go/packages ──────── multi-package loader (follows imports within module)
+  go/packages ──────── type-checked loader (follows imports within module)
        │
-  FuncIndex + []*ast.File
+  Program (Decls by FuncID) + []*ast.File
        │
        ├─── Call Graph ─────────────────────────────────────────────────┐
-       │    BuildCallGraph("main", index, fset)                         │
-       │         │                                                      │
-       │    Haar tree transform (bottom-up)                             │
-       │    Approximation = subtree energy                              │
+       │    BuildGraph(prog) ── typed edges: static · dynamic · ref     │
+       │    Graph.Tree("main") ── BFS tree, each function expanded once │
+       │    Approximation = energy of everything reachable              │
        │    Detail        = sibling heterogeneity                       │
        │         │                                                      │
        │    ┌────┴──────────────────────┐                               │
        │    │ Fan-in · Cliffs · Exports │                               │
        │    └───────────────────────────┘                               │
        │                                                                │
-       │    Dead Code ──────────────── reachable via call edges         │
-       │    computeDeadCode()           referenced as values (FuncMap)  │
+       │    Dead Code ──────────────── called (call edges)              │
+       │    Graph.DeadCode()            referenced (value use on path)  │
+       │                                interface-satisfying (external) │
        │                                unreachable                     │
        │                                                                │
        └─── Per-Line Signal ────────────────────────────────────────────┘
@@ -61,10 +61,12 @@ Go Source Files
 
 Builds a call graph rooted at the entry point (typically `main`), following call edges across all packages in the module. Each function node carries two wavelet coefficients after a bottom-up [Haar transform](https://en.wikipedia.org/wiki/Haar_wavelet):
 
-- **Approximation** (low-pass): total structural energy of the function plus everything it transitively calls. A high score means an expensive subtree — the most important functions to understand before making changes.
+- **Approximation** (low-pass): total structural energy of the function plus every distinct function it can transitively call, each counted once (recursive cycles included once). A high score means an expensive subtree — the most important functions to understand before making changes.
 - **Detail** (high-pass): population standard deviation of direct callees' approximations. A high score means the function's children are structurally heterogeneous — some trivial, some complex. This is the primary refactoring signal: the function is likely doing too many things at different levels of abstraction.
 
-The call graph loader uses [`golang.org/x/tools/go/packages`](https://pkg.go.dev/golang.org/x/tools/go/packages) to follow imports across the module boundary. Name-based call resolution handles the common cases; the resolution step is designed as a seam for upgrading to full type-aware analysis via [`golang.org/x/tools/go/callgraph`](https://pkg.go.dev/golang.org/x/tools/go/callgraph).
+The loader uses [`golang.org/x/tools/go/packages`](https://pkg.go.dev/golang.org/x/tools/go/packages) to type-check the entry package and every same-module package it imports (other dependencies come from export data). Every function is identified by its `FuncID`, the fully qualified name from `go/types` (`example.com/m/pkg.F`, `(*example.com/m/pkg.T).M`), so same-named functions in different packages never collide. Calls are resolved from type information: direct calls and concrete method calls exactly; calls through an interface to every in-scope method whose receiver type implements it (class-hierarchy analysis, which errs toward "reachable").
+
+The tree used for the coefficients is a breadth-first spanning tree of the call graph: each function is expanded once, at its shortest call distance from the entry, and later calls to it appear as leaves marked `(↺)`. `Report.CallGraph` lists each reachable function once.
 
 ### Structural boundary detection
 
@@ -86,15 +88,17 @@ A multi-level [Haar DWT](https://en.wikipedia.org/wiki/Discrete_wavelet_transfor
 
 ### Dead code detection
 
-Classifies every function in the package into three categories by traversing the call graph from the entry point:
+Classifies every function and method in scope into exactly one of four categories by traversing the call graph from the entry point and every package initializer (`init` functions and package-level variable initializers):
 
-**Called** — reachable via direct call edges. Safe to keep.
+**Called** — reachable through call edges alone (direct calls and interface dispatch). Safe to keep.
 
-**Referenced** — this is the category Go's native dead code tools miss. Functions that appear as *values* in reachable code — registered in `template.FuncMap`, passed to `http.HandleFunc`, assigned to function-typed variables, used as goroutine targets — are alive at runtime but have no visible call site. A two-pass scan identifies them: pass one collects all source positions that are in "call position" (the `Fun` field of a `CallExpr`); pass two finds identifiers at *other* positions that name functions in the index.
+**Referenced** — reachable only through a use as a *value* somewhere on the way: registered in `template.FuncMap`, passed to `http.HandleFunc`, stored in a map of handlers, taken as a method value. Alive at runtime if that value is ever invoked, and so is everything it calls. This is the category plain call-site searches miss.
 
-**Unreachable** — not called and not referenced from the entry point. Genuine deletion candidates.
+**Interface-satisfying** — not reached, but a method that implements an interface declared outside the analyzed packages (`fmt.Stringer`, `error`, `json.Marshaler`, `sort.Interface`, …). Code with no AST here — the standard library, dependencies — may call it; `Via` names the interface.
 
-The referenced/unreachable distinction matters most in codebases that use the standard library's `text/template` or `html/template` packages, where function maps are built at runtime and the compiler cannot trace the invocation.
+**Unreachable** — everything else. Genuine deletion candidates.
+
+Reflection is not modeled: a method invoked only by name through `reflect` or a template (`{{.Method}}`) is reported unreachable. [gointel](https://github.com/paulstuart/gointel)'s `deadcode` subcommand reconciles the report against template references.
 
 ### Structural clone detection
 
@@ -111,9 +115,9 @@ For background on code clone taxonomy and detection approaches, see:
 
 ### Engineering metrics
 
-Derived from the call graph in a single pass:
+Derived from the call graph:
 
-**Fan-in** — how many distinct call sites within the call graph reach each function. High fan-in combined with high complexity identifies the most dangerous functions to change: any bug propagates to all callers. This is related to the coupling/cohesion analysis introduced by [Stevens, Myers, and Constantine (1974)](https://doi.org/10.1147/sj.132.0115).
+**Fan-in** — how many distinct reachable functions call each function. High fan-in combined with high complexity identifies the most dangerous functions to change: any bug propagates to all callers. This is related to the coupling/cohesion analysis introduced by [Stevens, Myers, and Constantine (1974)](https://doi.org/10.1147/sj.132.0115).
 
 **Exported API hotspots** — the exported subset of the call graph ranked by total complexity. High-complexity exported functions place a cognitive and reliability burden on every consumer of the package.
 
@@ -188,7 +192,7 @@ Pairs of functions with similar Haar wavelet fingerprints — structural clone c
 
 #### `dead_code_analysis`
 
-Classifies every function as `called`, `referenced` (value use — FuncMap, callback), or `unreachable`.
+Classifies every function as `called`, `referenced` (value use — FuncMap, callback), `interface_satisfying` (implements an external interface, with `via`), or `unreachable`. Each entry carries its unique `id`.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -223,12 +227,14 @@ Usage:
 
 ```
 astwavelet/
-  analyze.go       — Analyze() entry point; Report struct
-  callgraph.go     — LoadPackage, BuildCallGraph, FuncIndex
+  analyze.go       — Analyze()/AnalyzeWith() entry points; Report struct
+  program.go       — LoadProgram, FuncID, entry-point resolution
+  graph.go         — typed call graph, reachability, BFS tree, reachable energy, fan-in
+  callgraph.go     — deprecated LoadPackage / LoadDir / BuildCallGraph wrappers
   cwt.go           — Ricker CWT, peak detection, band classification
   haar.go          — multi-level Haar DWT, per-line irregularity
-  metrics.go       — fan-in, exported hotspots, complexity cliffs
-  reachability.go  — dead code classification with value-reference tracking
+  metrics.go       — exported hotspots, complexity cliffs
+  reachability.go  — dead-code classification (called / referenced / interface-satisfying / unreachable)
   signal.go        — per-line complexity signal from AST positions
   similarity.go    — Haar fingerprints, cosine similarity, clone detection
   transform.go     — WaveletNode tree, BaselineComplexity, tree Haar transform

@@ -10,34 +10,12 @@ import (
 // function's own body; the total complexity includes everything it calls.
 // A high Ratio means: one call away from a complexity explosion.
 type ComplexityCliff struct {
-	Name          string
-	File          string
-	Line          int
-	SurfaceScore  float64 // body complexity only
-	TotalScore    float64 // full subtree (surface + all callees)
-	Ratio         float64 // TotalScore / SurfaceScore — higher = steeper cliff
-}
-
-// computeFanIn counts how many distinct parent nodes each function has in the
-// call graph tree. A high fan-in means many things depend on this function —
-// it's a high-risk change target regardless of its own complexity.
-func computeFanIn(root *WaveletNode) map[string]int {
-	fanIn := make(map[string]int)
-	var walk func(*WaveletNode)
-	walk = func(wn *WaveletNode) {
-		if wn == nil {
-			return
-		}
-		for _, child := range wn.Children {
-			name := strings.TrimSuffix(child.Name, " (↺)")
-			if name != "" {
-				fanIn[name]++
-			}
-			walk(child)
-		}
-	}
-	walk(root)
-	return fanIn
+	Name         string
+	File         string
+	Line         int
+	SurfaceScore float64 // body complexity only
+	TotalScore   float64 // full subtree (surface + all callees)
+	Ratio        float64 // TotalScore / SurfaceScore — higher = steeper cliff
 }
 
 // filterExported returns the subset of nodes whose function name is exported
