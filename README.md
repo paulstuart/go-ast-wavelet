@@ -19,6 +19,8 @@ Other reasons for stopping:
 - **Dense region detection was never tested against a simpler method** such as a moving average. Go's parser already gives exact function and type boundaries, so there was less for wavelets to find than in plain text.
 - **The call graph matches calls by name and starts from `main`**, so it misses handlers registered as values. In Caddy it reached 3 functions; a type-aware prototype that started from every function scored 2,236.
 
+**Warning:** the call graph on `main` expands a shared function again for every path that reaches it. On large or unusual codebases this can grow exponentially, and the analysis can hang or run out of memory. If you need the call graph, use the [`v0.1.0`](https://github.com/paulstuart/go-ast-wavelet/tree/v0.1.0) tag, which resolves calls by type and expands each function once. That tag doesn't have the later signal analysis fixes on `main`.
+
 Use these instead:
 
 - Dead code: [`deadcode`](https://pkg.go.dev/golang.org/x/tools/cmd/deadcode)
